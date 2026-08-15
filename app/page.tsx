@@ -57,6 +57,22 @@ function formatDate(value: string, includeYear = false) {
   }).format(parseDate(value));
 }
 
+function formatRange(startKey: string, endKey: string) {
+  const start = parseDate(startKey);
+  const end = parseDate(endKey);
+  const sameMonth = start.getMonth() === end.getMonth() && start.getFullYear() === end.getFullYear();
+  if (sameMonth) {
+    const startDay = new Intl.DateTimeFormat("cs-CZ", { day: "numeric" }).format(start);
+    return `${startDay}.–${formatDate(endKey)}`;
+  }
+  return `${formatDate(startKey)} – ${formatDate(endKey)}`;
+}
+
+// Fertile window: the days an egg and sperm can realistically meet, not a
+// single instant. Sperm survive up to ~5 days and the egg ~1 day, so we
+// mark the 5 days before the estimated ovulation day plus the day itself.
+const FERTILE_WINDOW_DAYS = 5;
+
 function monthGrid(year: number, month: number) {
   const first = new Date(year, month, 1, 12);
   const offset = (first.getDay() + 6) % 7;
@@ -71,10 +87,13 @@ function cycleForDay(state: AppState, day: Date) {
   const key = dateKey(day);
   for (const cycle of state.cycles) {
     const periodEnd = dateKey(addDays(cycle.start, state.periodLength - 1));
-    if (key >= cycle.start && key <= periodEnd) return { cycle, kind: "period" as const };
+    if (key >= cycle.start && key <= periodEnd) return { cycle, kind: "period" as const, peak: false };
     if (state.showOvulation) {
-      const ovulation = dateKey(addDays(cycle.start, state.cycleLength - 14));
-      if (key === ovulation) return { cycle, kind: "ovulation" as const };
+      const peak = dateKey(addDays(cycle.start, state.cycleLength - 14));
+      const fertileStart = dateKey(addDays(peak, -FERTILE_WINDOW_DAYS));
+      if (key >= fertileStart && key <= peak) {
+        return { cycle, kind: "ovulation" as const, peak: key === peak };
+      }
     }
   }
   return null;
@@ -131,16 +150,17 @@ function CalendarMonth({
           if (!day) return <span className="day empty" key={`empty-${index}`} />;
           const event = cycleForDay(state, day);
           const today = dateKey(day) === dateKey(TODAY);
+          const ovulationLabel = event?.peak ? "vrchol ovulace" : "plodný den";
           return (
             <button
               className={`day ${event ? `day-${event.kind}` : ""} ${today ? "today" : ""}`}
               key={dateKey(day)}
               onClick={() => onSelect(day)}
-              title={event?.kind === "period" ? "Menstruace" : event?.kind === "ovulation" ? "Odhad ovulace" : "Zapsat začátek menstruace"}
-              aria-label={`${day.getDate()}. ${MONTHS[month]}${event ? `, ${event.kind === "period" ? "menstruace" : "odhad ovulace"}` : ""}`}
+              title={event?.kind === "period" ? "Menstruace" : event?.kind === "ovulation" ? (event.peak ? "Vrchol ovulace (odhad)" : "Plodný den (odhad)") : "Zapsat začátek menstruace"}
+              aria-label={`${day.getDate()}. ${MONTHS[month]}${event ? `, ${event.kind === "period" ? "menstruace" : ovulationLabel}` : ""}`}
             >
               <span>{day.getDate()}</span>
-              {event?.kind === "ovulation" && <i aria-hidden="true">✦</i>}
+              {event?.peak && <i aria-hidden="true">✦</i>}
             </button>
           );
         })}
@@ -192,6 +212,7 @@ export default function Home() {
   }, [data]);
 
   const cycleDay = lastCycle ? Math.max(1, diffDays(lastCycle.start, TODAY) + 1) : 1;
+  const moonPhase = Math.min(1, cycleDay / data.cycleLength);
   const nextIn = nextCycle ? Math.max(0, diffDays(TODAY, nextCycle.start)) : 0;
 
   const openEditor = (date?: Date, cycleId?: string) => {
@@ -254,15 +275,17 @@ export default function Home() {
         "END:VEVENT",
       ].join("\r\n"));
       if (data.showOvulation) {
-        const ovulation = dateKey(addDays(cycle.start, data.cycleLength - 14));
+        const peak = dateKey(addDays(cycle.start, data.cycleLength - 14));
+        const fertileStart = dateKey(addDays(peak, -FERTILE_WINDOW_DAYS));
         events.push([
           "BEGIN:VEVENT",
           `UID:ovulation-${escape(cycle.id)}@luna-calendar`,
           `SEQUENCE:${cycle.sequence}`,
           `DTSTAMP:${stamp}`,
-          `DTSTART;VALUE=DATE:${compact(ovulation)}`,
-          `DTEND;VALUE=DATE:${compact(dateKey(addDays(ovulation, 1)))}`,
-          "SUMMARY:Odhad ovulace",
+          `DTSTART;VALUE=DATE:${compact(fertileStart)}`,
+          `DTEND;VALUE=DATE:${compact(dateKey(addDays(peak, 1)))}`,
+          "SUMMARY:Plodné dny (odhad ovulace)",
+          `DESCRIPTION:Vrchol ovulace přibližně ${escape(formatDate(peak, true))}.`,
           "TRANSP:TRANSPARENT",
           "STATUS:TENTATIVE",
           "END:VEVENT",
@@ -321,8 +344,11 @@ export default function Home() {
 
         <section className="summary-grid">
           <article className="cycle-hero">
-            <div className="cycle-ring" style={{ "--progress": `${Math.min(100, (cycleDay / data.cycleLength) * 100)}%` } as React.CSSProperties}>
-              <div><strong>{cycleDay}</strong><span>DEN CYKLU</span></div>
+            <div className="moon-stage">
+              <div className="moon-ring" style={{ "--phase": moonPhase } as React.CSSProperties}>
+                <div className="moon-lit" />
+              </div>
+              <div className="moon-caption"><strong>{cycleDay}</strong><span>DEN CYKLU</span></div>
             </div>
             <div className="cycle-copy">
               <span className="status-pill">Luteální fáze</span>
@@ -342,7 +368,11 @@ export default function Home() {
           </article>
           <article className="stat-card">
             <span className="stat-icon sparkle">✦</span>
-            <div><small>ODHAD OVULACE</small><strong>{nextCycle ? formatDate(dateKey(addDays(nextCycle.start, -14))) : "—"}</strong><p>plodné období</p></div>
+            <div>
+              <small>PLODNÉ DNY</small>
+              <strong>{nextCycle ? formatRange(dateKey(addDays(nextCycle.start, data.cycleLength - 14 - FERTILE_WINDOW_DAYS)), dateKey(addDays(nextCycle.start, data.cycleLength - 14))) : "—"}</strong>
+              <p>{nextCycle ? `vrchol ${formatDate(dateKey(addDays(nextCycle.start, data.cycleLength - 14)))}` : "plodné období"}</p>
+            </div>
           </article>
         </section>
 
@@ -364,7 +394,8 @@ export default function Home() {
 
           <div className="legend">
             <span><i className="legend-dot period" /> Menstruace</span>
-            <span><i className="legend-dot ovulation" /> Ovulace</span>
+            <span><i className="legend-dot ovulation" /> Plodné dny</span>
+            <span><i className="legend-dot ovulation-peak">✦</i> Vrchol ovulace</span>
             <span><i className="legend-dot today-dot" /> Dnes</span>
             <em>Odhady jsou orientační, nejedná se o antikoncepční metodu.</em>
           </div>
